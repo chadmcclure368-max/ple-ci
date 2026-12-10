@@ -1,0 +1,257 @@
+name: Harbor Eval Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Mode: build-only | kit-check | eval | artifacts-check"
+        required: true
+        default: "eval"
+        type: choice
+        options:
+          - build-only
+          - kit-check
+          - eval
+          - artifacts-check
+      harness_repo:
+        description: "GitHub owner/repo of harness"
+        required: true
+        default: "chadmcclure368-max/axiom-ple"
+      harness_ref:
+        description: "Branch or commit SHA"
+        required: true
+        default: "main"
+      harness_subdir:
+        description: "Optional subdirectory inside harness_repo"
+        required: false
+        default: ""
+      model_api_override:
+        description: "Optional local override for model_api"
+        required: false
+        default: ""
+      model_base_url:
+        description: "Public HTTPS OpenAI-compatible base URL"
+        required: false
+        default: ""
+      tasks:
+        description: "Comma-separated dev task IDs"
+        required: false
+        default: ""
+      judge_model:
+        description: "Optional JUDGE_MODEL override"
+        required: false
+        default: ""
+      env_overrides:
+        description: "Optional comma-separated KEY=VAL pairs injected into submission.yaml env"
+        required: false
+        default: ""
+      sequential_prune:
+        description: "Run tasks one-by-one and prune task Docker images between tasks"
+        required: false
+        default: "false"
+      run_tag:
+        description: "Tag for private results branch"
+        required: false
+        default: "run"
+
+jobs:
+  run-eval:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - name: Check host resources and maximize disk space
+        run: |
+          echo "CPUs=$(nproc) RAM=$(free -h | awk '/Mem:/{print $2}')"
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          docker system prune -af >/dev/null 2>&1 || true
+          df -h / | tail -n 1
+
+      - name: Install uv and Harbor 0.20.0
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null 2>&1
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/uv" tool install harbor==0.20.0 --with websockets >/dev/null 2>&1
+
+      - name: Clone harness and kit quietly
+        env:
+          GH_PAT: ${{ secrets.HARNESS_GH_TOKEN }}
+        run: |
+          mkdir -p /tmp/ple-upload
+          git clone -q --depth 1 https://github.com/google-research/ple.git /tmp/ple
+          if [ "${{ inputs.harness_repo }}" = "google-research/ple" ]; then
+            cp -a /tmp/ple /tmp/harness-repo
+          else
+            git clone -q "https://x-access-token:${GH_PAT}@github.com/${{ inputs.harness_repo }}.git" /tmp/harness-repo
+            git -C /tmp/harness-repo checkout -q "${{ inputs.harness_ref }}"
+          fi
+          SUBDIR="${{ inputs.harness_subdir }}"
+          if [ -n "$SUBDIR" ]; then
+            cp -a "/tmp/harness-repo/$SUBDIR" /tmp/harness
+          else
+            cp -a /tmp/harness-repo /tmp/harness
+          fi
+
+      - name: Configure temporary local model_api and env overrides
+        if: inputs.model_api_override != '' || inputs.env_overrides != ''
+        run: |
+          python3 - <<'PY'
+          import pathlib, yaml
+          p = pathlib.Path("/tmp/harness/submission.yaml")
+          d = yaml.safe_load(p.read_text())
+          override = "${{ inputs.model_api_override }}".strip()
+          if override:
+            d["model_api"] = override
+            if override.startswith("openai-compatible/"):
+              d["model_base_url"] = "https://llm.example.org/v1"
+          env_raw = "${{ inputs.env_overrides }}".strip()
+          if env_raw:
+            env = dict(d.get("env") or {})
+            for item in env_raw.split(","):
+              if "=" in item:
+                k, v = item.split("=", 1)
+                env[k.strip()] = v.strip()
+            d["env"] = env
+          p.write_text(yaml.safe_dump(d, sort_keys=False))
+          PY
+          if [ -d /tmp/harness/.git ]; then
+            git -C /tmp/harness config user.email "ci@local.invalid"
+            git -C /tmp/harness config user.name "Runner"
+            git -C /tmp/harness add submission.yaml
+            git -C /tmp/harness commit -q -m "ci: local overrides" || true
+          fi
+
+      - name: Write local.env securely
+        env:
+          MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          JUDGE_API_KEY: ${{ secrets.JUDGE_API_KEY }}
+          JUDGE_BASE_URL: ${{ secrets.JUDGE_BASE_URL }}
+        run: |
+          {
+            [ -n "$MODEL_API_KEY" ] && echo "MODEL_API_KEY=$MODEL_API_KEY"
+            [ -n "$HF_TOKEN" ] && echo "HF_TOKEN=$HF_TOKEN"
+            [ -n "$JUDGE_API_KEY" ] && echo "JUDGE_API_KEY=$JUDGE_API_KEY"
+            [ -n "$JUDGE_BASE_URL" ] && echo "JUDGE_BASE_URL=$JUDGE_BASE_URL"
+            [ -n "${{ inputs.judge_model }}" ] && echo "JUDGE_MODEL=${{ inputs.judge_model }}"
+          } > /tmp/ple/local.env
+          chmod 600 /tmp/ple/local.env
+
+      - name: Execute requested mode
+        id: run_step
+        working-directory: /tmp/ple
+        run: |
+          set +e
+          LOG=/tmp/ple-upload/runner.log
+          RC=0
+          if [ "${{ inputs.mode }}" = "build-only" ]; then
+            uv run python -m kit validate /tmp/harness >>"$LOG" 2>&1 && uv run python -m kit build /tmp/harness >>"$LOG" 2>&1
+            RC=$?
+          elif [ "${{ inputs.mode }}" = "kit-check" ]; then
+            ARGS="--env-file local.env --cancel-test"
+            [ -n "${{ inputs.model_base_url }}" ] && ARGS="$ARGS --model-base-url ${{ inputs.model_base_url }}"
+            uv run python -m kit check /tmp/harness $ARGS >>"$LOG" 2>&1
+            RC=$?
+          elif [ "${{ inputs.mode }}" = "artifacts-check" ]; then
+            uv run python -m kit artifacts /tmp/harness >>"$LOG" 2>&1
+            RC=$?
+          elif [ "${{ inputs.mode }}" = "eval" ]; then
+            BASE_ARGS="--env-file local.env --trials 1"
+            [ -n "${{ inputs.model_base_url }}" ] && BASE_ARGS="$BASE_ARGS --model-base-url ${{ inputs.model_base_url }}"
+            mkdir -p /tmp/ple-run-out
+            if [ "${{ inputs.sequential_prune }}" = "true" ] && [ -n "${{ inputs.tasks }}" ]; then
+              IFS=',' read -ra TASK_LIST <<< "${{ inputs.tasks }}"
+              for t in "${TASK_LIST[@]}"; do
+                t=$(echo "$t" | xargs)
+                [ -z "$t" ] && continue
+                echo "[eval] starting task: $t"
+                uv run python eval/run.py /tmp/harness $BASE_ARGS --tasks "$t" --out "/tmp/ple-run-out/$t" --no-export >>"$LOG" 2>&1 || true
+                docker container prune -f >/dev/null 2>&1 || true
+                docker images --format '{{.Repository}}:{{.Tag}}' | grep -vE '^(plebench-|python:|debian:|ubuntu:|<none>)' | xargs -r docker rmi -f >/dev/null 2>&1 || true
+                docker builder prune -af >/dev/null 2>&1 || true
+                rm -rf ~/.cache/plebench/tasks/* || true
+                echo "[eval] finished task: $t (disk $(df -h / | awk 'NR==2{print $4}') free)"
+              done
+            else
+              ARGS="$BASE_ARGS --out /tmp/ple-run-out"
+              [ -n "${{ inputs.tasks }}" ] && ARGS="$ARGS --tasks ${{ inputs.tasks }}"
+              uv run python eval/run.py /tmp/harness $ARGS >>"$LOG" 2>&1
+              RC=$?
+            fi
+          fi
+          echo "Execution finished rc=$RC"
+          echo "run_rc=$RC" >> "$GITHUB_OUTPUT"
+
+      - name: Push results and artifacts to PRIVATE ple-results repo
+        if: always()
+        env:
+          GH_PAT: ${{ secrets.HARNESS_GH_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, shutil
+          src_root = pathlib.Path("/tmp/ple-run-out")
+          dst_root = pathlib.Path("/tmp/ple-upload")
+          dst_root.mkdir(parents=True, exist_ok=True)
+          if src_root.exists():
+            for pat in ("results.json", "export.json", "*/results.json", "*/export.json"):
+              for p in src_root.glob(pat):
+                rel = p.relative_to(src_root)
+                out = dst_root / rel
+                out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(p, out)
+            for art in list(src_root.glob("artifacts")) + list(src_root.glob("*/artifacts")):
+              if art.is_dir():
+                rel = art.relative_to(src_root)
+                shutil.copytree(art, dst_root / rel, dirs_exist_ok=True)
+            diag_names = {
+                "reward.txt", "reward.json", "metrics.json", "client_metrics.json",
+                "grade.json", "test-stdout.txt", "verifier.log", "eval.stderr.txt",
+                "serve.log", "trajectory.json", "result.json", "GRADER_FAILED.txt",
+                "harbor.log",
+            }
+            for p in src_root.rglob("*"):
+              if p.is_file() and p.name in diag_names and "artifacts" not in p.parts:
+                rel = p.relative_to(src_root)
+                out = dst_root / "diag" / rel
+                out.parent.mkdir(parents=True, exist_ok=True)
+                if p.stat().st_size <= 4 * 1024 * 1024:
+                  shutil.copy2(p, out)
+                else:
+                  data = p.read_bytes()
+                  out.write_bytes(data[:1024*1024] + b"\n...TRUNCATED...\n" + data[-1024*1024:])
+          cache = pathlib.Path.home() / ".cache" / "plebench"
+          if cache.exists():
+            for p in cache.rglob("*"):
+              if p.is_file() and (p.name == "check.json" or p.suffix == ".log"):
+                rel = p.relative_to(cache)
+                out = dst_root / "cache" / rel
+                out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(p, out)
+          # Never store any file > 45MB in git branch
+          for p in list(dst_root.rglob("*")):
+            if p.is_file() and p.stat().st_size > 45 * 1024 * 1024:
+              p.unlink()
+          (dst_root / "meta.json").write_text(json.dumps({
+              "run_id": "${{ github.run_id }}",
+              "tag": "${{ inputs.run_tag }}",
+              "mode": "${{ inputs.mode }}",
+              "harness_repo": "${{ inputs.harness_repo }}",
+              "harness_subdir": "${{ inputs.harness_subdir }}",
+              "harness_ref": "${{ inputs.harness_ref }}",
+              "model_api": "${{ inputs.model_api_override }}",
+              "tasks": "${{ inputs.tasks }}",
+              "env_overrides": "${{ inputs.env_overrides }}",
+          }, indent=2))
+          PY
+          cd /tmp/ple-upload
+          git init -q
+          git config user.email "ci@local.invalid"
+          git config user.name "Runner"
+          git checkout -q -b "run-${{ github.run_id }}"
+          git add -A
+          git commit -q -m "run ${{ github.run_id }} (${{ inputs.run_tag }})"
+          git push -q -f "https://x-access-token:${GH_PAT}@github.com/chadmcclure368-max/ple-results.git" "HEAD:refs/heads/run-${{ github.run_id }}"
+          echo "Pushed results privately to ple-results branch run-${{ github.run_id }}"
+
+      - name: Final exit check
+        run: |
+          exit "${{ steps.run_step.outputs.run_rc }}"
